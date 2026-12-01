@@ -1,0 +1,6 @@
+{
+  "name": "YT2MP3 Direct — 원클릭 유튜브 MP3 추출기",
+  "description": "유튜브 링크를 붙여넣고 버튼 하나로 320kbps 고음질 MP3를 데스크탑에 즉시 다운로드하는 개인용 초간단 웹 애플리케이션 (GitHub Pages & Actions 배포 지원)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
