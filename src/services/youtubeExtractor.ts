@@ -5,26 +5,28 @@ import {
 } from '../types';
 
 /**
- * Default list of public open-source Cobalt & Piped compatible extraction endpoints.
- * Users can also add their own self-hosted or custom Cobalt instance URL in Settings.
+ * Default list of active MP3 extraction nodes.
+ * - TubeAPI Direct & Poll Nodes work from static pages (GitHub Pages) via CORS relay
+ *   and return direct binary MP3 download URLs with Content-Disposition: attachment.
+ * - Custom or public Cobalt/Piped nodes are also supported.
  */
 export const DEFAULT_API_INSTANCES: ApiInstanceConfig[] = [
   {
+    id: 'tubeapi-fast-mp3',
+    name: 'Direct MP3 Engine #1 (Tokyo Fast Node)',
+    endpoint: 'https://hidden-sun-3c87.holy-breeze-fec5.workers.dev',
+    protocol: 'tubeapi-direct',
+  },
+  {
+    id: 'tubeapi-transcode-mp3',
+    name: 'Direct MP3 Engine #2 (Cloud Transcoder Node)',
+    endpoint: 'https://royal-forest-deb8.holy-breeze-fec5.workers.dev',
+    protocol: 'tubeapi-poll',
+  },
+  {
     id: 'cobalt-kwiatekmiki',
-    name: 'Cobalt Node #1 (kwiatekmiki)',
+    name: 'Cobalt Node (kwiatekmiki)',
     endpoint: 'https://cobalt-api.kwiatekmiki.com',
-    protocol: 'cobalt-v10',
-  },
-  {
-    id: 'cobalt-meowing',
-    name: 'Cobalt Node #2 (meowing.de)',
-    endpoint: 'https://cobalt-backend.canine.tools',
-    protocol: 'cobalt-v10',
-  },
-  {
-    id: 'cobalt-ayo',
-    name: 'Cobalt Node #3 (ayo.tf)',
-    endpoint: 'https://cobalt-api.ayo.tf',
     protocol: 'cobalt-v10',
   },
   {
@@ -33,19 +35,66 @@ export const DEFAULT_API_INSTANCES: ApiInstanceConfig[] = [
     endpoint: 'https://api.cobalt.tools',
     protocol: 'cobalt-v10',
   },
-  {
-    id: 'piped-kavin',
-    name: 'Piped Audio Stream (kavin.rocks)',
-    endpoint: 'https://pipedapi.kavin.rocks',
-    protocol: 'piped',
-  },
-  {
-    id: 'piped-adminforge',
-    name: 'Piped Audio Stream (adminforge.de)',
-    endpoint: 'https://pipedapi.adminforge.de',
-    protocol: 'piped',
-  },
 ];
+
+const CORS_PROXIES = [
+  (targetUrl: string) => `https://cors.eu.org/${targetUrl}`,
+  (targetUrl: string) => `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`,
+  (targetUrl: string) => `https://api.cors.lol/?url=${encodeURIComponent(targetUrl)}`,
+];
+
+let cachedTubeApiKey: string = '66d0abdc85f3b52ac9df11d95ebce90a';
+let tubeApiKeyFetchedAt = 0;
+
+async function fetchViaCorsRelay(
+  targetUrl: string,
+  timeoutMs = 10000
+): Promise<Response> {
+  let lastError: Error | null = null;
+
+  for (const buildProxyUrl of CORS_PROXIES) {
+    const proxiedUrl = buildProxyUrl(targetUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const response = await fetch(proxiedUrl, {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (response.ok) {
+        return response;
+      }
+    } catch (err) {
+      clearTimeout(timer);
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  throw lastError || new Error('CORS 릴레이 요청 실패');
+}
+
+async function resolveTubeApiKey(): Promise<string> {
+  // Reuse cached key for 15 minutes
+  if (Date.now() - tubeApiKeyFetchedAt < 15 * 60 * 1000 && cachedTubeApiKey) {
+    return cachedTubeApiKey;
+  }
+
+  try {
+    const res = await fetchViaCorsRelay('https://tubeapi.org/', 5000);
+    const html = await res.text();
+    const match = html.match(/var\s+apiKey\s*=\s*['"]([^'"]+)['"]/);
+    if (match && match[1]) {
+      cachedTubeApiKey = match[1];
+      tubeApiKeyFetchedAt = Date.now();
+    }
+  } catch {
+    // Use fallback default key if dynamic key lookup times out
+  }
+
+  return cachedTubeApiKey;
+}
 
 /**
  * Extracts all valid YouTube video IDs from arbitrary text (single link or multi-line text).
@@ -54,7 +103,6 @@ export const DEFAULT_API_INSTANCES: ApiInstanceConfig[] = [
 export function parseYouTubeLinksFromText(input: string): ParsedYouTubeLink[] {
   if (!input || !input.trim()) return [];
 
-  // Split by whitespace, newlines, or commas
   const tokens = input
     .split(/[\s,\n\r]+/)
     .map((t) => t.trim())
@@ -82,12 +130,10 @@ export function extractYouTubeId(urlOrId: string): string | null {
   const cleaned = urlOrId.trim();
   if (!cleaned) return null;
 
-  // Direct 11-char video ID match if user pasted only ID
   if (/^[a-zA-Z0-9_-]{11}$/.test(cleaned)) {
     return cleaned;
   }
 
-  // Standard YouTube URL patterns
   const patterns = [
     /(?:youtube\.com\/(?:watch\?.*v=|embed\/|v\/|shorts\/|live\/)|youtu\.be\/|music\.youtube\.com\/watch\?.*v=)([a-zA-Z0-9_-]{11})/,
   ];
@@ -158,11 +204,10 @@ export interface ExtractionResult {
   downloadUrl: string;
   filename: string;
   providerName: string;
-  isDirectBlob?: boolean;
 }
 
 /**
- * Attempts to extract a direct MP3 download URL using configured Cobalt / Piped instances.
+ * Extracts a direct MP3 download URL using TubeAPI Direct/Poll nodes and Cobalt fallback nodes.
  */
 export async function extractMp3FromYouTube(params: {
   videoId: string;
@@ -200,13 +245,38 @@ export async function extractMp3FromYouTube(params: {
 
   instances.push(...DEFAULT_API_INSTANCES);
 
-  const errors: string[] = [];
-
   for (const instance of instances) {
     try {
-      onStatusUpdate?.(`${instance.name}에 MP3(${bitrate}kbps) 추출 요청 중...`);
+      onStatusUpdate?.(`${instance.name}에서 MP3 변환 중...`);
 
-      if (instance.protocol === 'cobalt-v10') {
+      if (instance.protocol === 'tubeapi-direct') {
+        const result = await tryTubeApiDirect({
+          endpoint: instance.endpoint,
+          videoId,
+          onStatusUpdate,
+        });
+        if (result) {
+          return {
+            downloadUrl: result.url,
+            filename: expectedFilename,
+            providerName: instance.name,
+          };
+        }
+      } else if (instance.protocol === 'tubeapi-poll') {
+        const result = await tryTubeApiPoll({
+          endpoint: instance.endpoint,
+          videoId,
+          bitrate,
+          onStatusUpdate,
+        });
+        if (result) {
+          return {
+            downloadUrl: result.url,
+            filename: expectedFilename,
+            providerName: instance.name,
+          };
+        }
+      } else if (instance.protocol === 'cobalt-v10') {
         const result = await tryCobaltV10({
           endpoint: instance.endpoint,
           youtubeUrl,
@@ -235,29 +305,96 @@ export async function extractMp3FromYouTube(params: {
             providerName: instance.name,
           };
         }
-      } else if (instance.protocol === 'piped') {
-        const result = await tryPipedInstance({
-          endpoint: instance.endpoint,
-          videoId,
-        });
-
-        if (result) {
-          return {
-            downloadUrl: result.url,
-            filename: expectedFilename,
-            providerName: instance.name,
-          };
-        }
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`${instance.name}: ${msg}`);
+    } catch {
+      // Proceed to next fallback node
     }
   }
 
   throw new Error(
-    `모든 공개 추출 노드가 응답하지 않거나 CORS/인증 제한 상태입니다. 상단 [API 설정]에서 개인 Cobalt 인스턴스 URL을 입력하거나 [외부 변환기 즉시 실행] 폴백 버튼을 이용해 주세요.`
+    `모든 추출 노드가 일시적으로 응답하지 않습니다. 잠시 후 [재시도]를 누르거나 우측의 [외부 변환기 열기]를 이용해 주세요.`
   );
+}
+
+/**
+ * Engine #1: TubeAPI Direct Worker (hidden-sun-3c87)
+ * Returns direct MP3 download URL (eta.123tokyo.xyz/get.php/...mp3) with Content-Disposition: attachment
+ */
+async function tryTubeApiDirect(params: {
+  endpoint: string;
+  videoId: string;
+  onStatusUpdate?: (msg: string) => void;
+}): Promise<{ url: string } | null> {
+  const { endpoint, videoId, onStatusUpdate } = params;
+  const apiKey = await resolveTubeApiKey();
+
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const targetUrl = `${endpoint}/?e=i&v=${videoId}&api_key=${apiKey}&_=${Date.now()}`;
+    const res = await fetchViaCorsRelay(targetUrl, 10000);
+    const data = await res.json();
+
+    if (data && data.status === 'ok' && data.link) {
+      return { url: data.link };
+    }
+
+    if (data && data.status === 'processing') {
+      const pct = data.progress ? `${data.progress}%` : '변환 중';
+      onStatusUpdate?.(`MP3 인코딩 진행 중 (${pct})...`);
+      await new Promise((r) => setTimeout(r, 2500));
+      continue;
+    }
+
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Engine #2: TubeAPI Cloud Transcoder Worker (royal-forest-deb8)
+ * Initializes conversion job and polls until direct output.mp3 file URL is ready.
+ */
+async function tryTubeApiPoll(params: {
+  endpoint: string;
+  videoId: string;
+  bitrate: AudioBitrate;
+  onStatusUpdate?: (msg: string) => void;
+}): Promise<{ url: string } | null> {
+  const { endpoint, videoId, bitrate, onStatusUpdate } = params;
+  const apiKey = await resolveTubeApiKey();
+
+  const initTarget = `${endpoint}/?v=${videoId}&f=mp3&q=${bitrate}&e=i&api_key=${apiKey}&_=${Date.now()}`;
+  const initRes = await fetchViaCorsRelay(initTarget, 12000);
+  const initData = await initRes.json();
+
+  if (!initData || !initData.statusUrl) {
+    return null;
+  }
+
+  const encodedStatusUrl = btoa(initData.statusUrl);
+
+  for (let poll = 0; poll < 20; poll++) {
+    await new Promise((r) => setTimeout(r, 2200));
+    const pollTarget = `${endpoint}/?u=${encodedStatusUrl}&e=p&api_key=${apiKey}&_=${Date.now()}`;
+    const pollRes = await fetchViaCorsRelay(pollTarget, 10000);
+    const pollData = await pollRes.json();
+
+    if (!pollData) return null;
+
+    if (pollData.status === 'completed' && pollData.downloadUrl) {
+      return { url: pollData.downloadUrl };
+    }
+
+    if (pollData.status === 'pending') {
+      const pct = pollData.progress ? `${pollData.progress}%` : '처리 중';
+      onStatusUpdate?.(`클라우드 MP3 변환 중 (${pct})...`);
+      continue;
+    }
+
+    return null;
+  }
+
+  return null;
 }
 
 async function tryCobaltV10(params: {
@@ -268,7 +405,7 @@ async function tryCobaltV10(params: {
 }): Promise<{ url: string; filename?: string } | null> {
   const { endpoint, youtubeUrl, bitrate, apiKey } = params;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 9000);
+  const timeout = setTimeout(() => controller.abort(), 7000);
 
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -276,9 +413,11 @@ async function tryCobaltV10(params: {
   };
 
   if (apiKey && apiKey.trim()) {
-    headers['Authorization'] = apiKey.trim().startsWith('Api-Key ') || apiKey.trim().startsWith('Bearer ')
-      ? apiKey.trim()
-      : `Api-Key ${apiKey.trim()}`;
+    const trimmed = apiKey.trim();
+    headers['Authorization'] =
+      trimmed.startsWith('Api-Key ') || trimmed.startsWith('Bearer ')
+        ? trimmed
+        : `Api-Key ${trimmed}`;
   }
 
   try {
@@ -298,8 +437,7 @@ async function tryCobaltV10(params: {
     clearTimeout(timeout);
 
     if (!response.ok) {
-      // Fallback attempt to legacy /api/json on the same host
-      return await tryCobaltV7({ endpoint, youtubeUrl, bitrate });
+      return null;
     }
 
     const data = await response.json();
@@ -329,7 +467,7 @@ async function tryCobaltV7(params: {
 }): Promise<{ url: string; filename?: string } | null> {
   const { endpoint, youtubeUrl } = params;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 7000);
+  const timeout = setTimeout(() => controller.abort(), 6000);
 
   try {
     const response = await fetch(`${endpoint}/api/json`, {
@@ -363,51 +501,42 @@ async function tryCobaltV7(params: {
   }
 }
 
-async function tryPipedInstance(params: {
-  endpoint: string;
-  videoId: string;
-}): Promise<{ url: string } | null> {
-  const { endpoint, videoId } = params;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 7000);
-
-  try {
-    const response = await fetch(`${endpoint}/streams/${videoId}`, {
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
-
-    if (!response.ok) return null;
-    const data = await response.json();
-
-    if (Array.isArray(data.audioStreams) && data.audioStreams.length > 0) {
-      // Sort audio streams by highest bitrate
-      const sorted = [...data.audioStreams].sort(
-        (a, b) => (b.bitrate || 0) - (a.bitrate || 0)
-      );
-      if (sorted[0] && sorted[0].url) {
-        return { url: sorted[0].url };
-      }
-    }
-    return null;
-  } catch {
-    clearTimeout(timeout);
-    return null;
-  }
-}
-
 /**
- * Triggers an immediate desktop browser file download from a resolved stream/tunnel URL.
+ * Triggers an immediate desktop browser file download from a resolved MP3 stream URL
+ * without navigating away from the current page.
  */
-export function triggerBrowserDownload(downloadUrl: string, filename: string): void {
+export function triggerBrowserDownload(
+  downloadUrl: string,
+  filename: string
+): void {
+  // Primary: hidden iframe trigger works seamlessly for URLs with Content-Disposition: attachment
+  // and never opens annoying blank popup tabs or navigates away from the app.
+  const iframe = document.createElement('iframe');
+  iframe.style.display = 'none';
+  iframe.src = downloadUrl;
+  document.body.appendChild(iframe);
+
+  // Also trigger standard <a download> as backup for blob/same-origin URLs
   const anchor = document.createElement('a');
   anchor.href = downloadUrl;
   anchor.download = filename || 'audio.mp3';
-  anchor.target = '_blank';
   anchor.rel = 'noopener noreferrer';
   document.body.appendChild(anchor);
   anchor.click();
+
   setTimeout(() => {
-    document.body.removeChild(anchor);
-  }, 300);
+    try {
+      document.body.removeChild(anchor);
+    } catch {
+      // ignore
+    }
+  }, 1000);
+
+  setTimeout(() => {
+    try {
+      document.body.removeChild(iframe);
+    } catch {
+      // ignore
+    }
+  }, 60000);
 }

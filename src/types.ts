@@ -41,7 +41,7 @@ export interface ApiInstanceConfig {
   id: string;
   name: string;
   endpoint: string;
-  protocol: 'cobalt-v10' | 'cobalt-v7' | 'piped';
+  protocol: 'tubeapi-direct' | 'tubeapi-poll' | 'cobalt-v10' | 'cobalt-v7' | 'piped';
   isCustom?: boolean;
 }
 
